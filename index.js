@@ -83,6 +83,88 @@ class GetatextClient {
 
 const smsClient = new GetatextClient(process.env.GETATEXT_API_KEY);
 
+function extractTrackerLink(rawStatus) {
+  const text =
+    typeof rawStatus === 'string'
+      ? rawStatus
+      : JSON.stringify(rawStatus || {});
+  const match = text.match(/https?:\/\/(?:[\w-]+\.)*(?:ubereats\.com|uber\.com)\/[^\s"'<>)]+/i);
+  return match ? match[0] : null;
+}
+
+function parseNumberResponse(rawResp) {
+  if (typeof rawResp === 'string') {
+    // Common SMS-activate / Getatext format: ACCESS_NUMBER:activationId:phoneNumber
+    const parts = rawResp.trim().split(':');
+    if (parts[0] === 'ACCESS_NUMBER' && parts.length >= 3) {
+      return { activationId: parts[1], phoneNumber: parts[2] };
+    }
+    return null;
+  }
+  if (rawResp && typeof rawResp === 'object') {
+    const activationId = rawResp.activationId || rawResp.id || rawResp.tzid || null;
+    const phoneNumber = rawResp.phoneNumber || rawResp.number || rawResp.phone || null;
+    if (activationId && phoneNumber) {
+      return { activationId: String(activationId), phoneNumber: String(phoneNumber) };
+    }
+  }
+  return null;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForUberEatsTracker(interaction, draftUUID, country = process.env.GETATEXT_COUNTRY || '0') {
+  if (!smsClient.isConfigured()) {
+    return;
+  }
+
+  let rental = null;
+  try {
+    const numResp = await smsClient.getNumber('ub', country);
+    rental = parseNumberResponse(numResp);
+    if (!rental) {
+      return;
+    }
+
+    // Mark number as ready / SMS sent
+    await smsClient.setStatus(rental.activationId, 1).catch(() => {});
+
+    await interaction.followUp({
+      content: `📱 Tracking SMS number \`${rental.phoneNumber}\` assigned for draft \`${draftUUID}\`. Waiting for Uber Eats tracker text...`,
+      flags: MessageFlags.Ephemeral,
+    }).catch(() => {});
+
+    const maxAttempts = 36; // ~3 minutes at 5s intervals
+    for (let i = 0; i < maxAttempts; i++) {
+      await sleep(5000);
+      const statusResp = await smsClient.getStatus(rental.activationId);
+      const trackerUrl = extractTrackerLink(statusResp);
+
+      if (trackerUrl) {
+        await smsClient.setStatus(rental.activationId, 6).catch(() => {});
+        const msg = `🛵 **Uber Eats Tracker Ready** (Draft \`${draftUUID}\`):\n${trackerUrl}`;
+        await interaction.user.send({ content: msg }).catch(async () => {
+          await interaction.followUp({ content: msg, flags: MessageFlags.Ephemeral }).catch(() => {});
+        });
+        return;
+      }
+
+      const statusStr = typeof statusResp === 'string' ? statusResp : JSON.stringify(statusResp || {});
+      if (statusStr.includes('STATUS_CANCEL') || statusStr.includes('NO_ACTIVATION')) {
+        return;
+      }
+    }
+  } catch (err) {
+    console.error('Getatext tracker polling error:', err);
+  } finally {
+    if (rental?.activationId) {
+      await smsClient.setStatus(rental.activationId, 8).catch(() => {});
+    }
+  }
+}
+
 // ============================================================================
 // 2. DATA STORE (USERS, CREDITS, BALANCE, CARDS, DEPOSITS & ORDERS)
 // ============================================================================
@@ -522,10 +604,19 @@ async function executeOrder(interaction, order, selectedCard) {
 
   deletePendingOrder(order.orderId);
   const last4 = String(selectedCard.number || '').slice(-4) || '????';
+  const placedMsg = `✅ Order placed for **${order.storeName}** using card ending in **...${last4}**! Draft ID: \`${res.draftUUID}\``;
+
   await interaction.editReply({
-    content: `✅ Order submitted using card ending in **...${last4}**! Draft ID: \`${res.draftUUID}\``,
+    content: placedMsg,
     embeds: [],
     components: [],
+  });
+
+  await interaction.user.send({ content: placedMsg }).catch(() => {});
+
+  // Poll Getatext SMS for the Uber Eats tracker link and send it when received
+  waitForUberEatsTracker(interaction, res.draftUUID).catch((err) => {
+    console.error('Tracker notification failed:', err);
   });
 }
 

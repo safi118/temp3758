@@ -1,5 +1,7 @@
 require('dotenv').config();
 
+const http = require('http');
+
 const {
   Client,
   GatewayIntentBits,
@@ -30,7 +32,7 @@ const commands = [
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
-client.once('ready', () => {
+client.once('clientReady', () => {
   console.log(`Bot is online as ${client.user.tag}`);
 });
 
@@ -83,6 +85,16 @@ client.on('interactionCreate', async interaction => {
     }
   }
 });
+
+// Status page so the service has a public URL and a health check target.
+const PORT = process.env.PORT || 8080;
+http
+  .createServer((req, res) => {
+    const online = client.isReady();
+    res.writeHead(online ? 200 : 503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: online ? 'online' : 'starting', bot: online ? client.user.tag : null }));
+  })
+  .listen(PORT, '0.0.0.0', () => console.log(`Status page listening on ${PORT}`));
 
 async function start() {
   const rest = new REST({ version: '10' }).setToken(DISCORD_TOKEN);

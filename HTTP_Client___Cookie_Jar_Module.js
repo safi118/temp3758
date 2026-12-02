@@ -1,144 +1,93 @@
-const crypto = require('crypto');
-
-class CookieJar {
-  constructor() {
-    this.cookies = new Map();
-    this.size = 0;
-  }
-
-  _key(name, domain = 'uber.com') {
-    return `${String(domain).replace(/^\./, '')}::${name}`;
-  }
-
-  get(name) {
-    for (const [, cookie] of this.cookies.entries()) {
-      if (cookie.name === name) return cookie.value;
-    }
-    return '';
-  }
-
-  has(name) {
-    return Boolean(this.get(name));
-  }
-
-  set(name, value, domain = 'uber.com') {
-    const cleanDomain = String(domain || 'uber.com').replace(/^\./, '');
-    this.cookies.set(this._key(name, cleanDomain), {
-      name,
-      value: String(value),
-      domain: cleanDomain,
-    });
-    this.size = this.cookies.size;
-  }
-
-  setFromHeaders(setCookieHeader, fallbackDomain = 'uber.com') {
-    if (!setCookieHeader) return;
-    const rawList = Array.isArray(setCookieHeader) ? setCookieHeader : [String(setCookieHeader)];
-    for (const entry of rawList) {
-      const firstPart = String(entry).split(';')[0] || '';
-      const eqIdx = firstPart.indexOf('=');
-      if (eqIdx <= 0) continue;
-      const name = firstPart.slice(0, eqIdx).trim();
-      const value = firstPart.slice(eqIdx + 1).trim();
-      const domainMatch = String(entry).match(/domain=([^;]+)/i);
-      const domain = domainMatch ? domainMatch[1].trim() : fallbackDomain;
-      if (name) {
-        this.set(name, value, domain);
-      }
-    }
-  }
-
-  headerFor(targetUrl) {
-    let host = 'uber.com';
-    try {
-      host = new URL(targetUrl).hostname.toLowerCase();
-    } catch {}
-
-    const isPaymentsHost = host.includes('payments-orchid.uber.com');
-    const parts = [];
-
-    for (const [, cookie] of this.cookies.entries()) {
-      const cDomain = cookie.domain.toLowerCase();
-      const domainMatches =
-        host === cDomain ||
-        host.endsWith(`.${cDomain}`) ||
-        cDomain.endsWith(`.${host}`) ||
-        cDomain.includes('uber.com');
-
-      if (!domainMatches) continue;
-
-      // Avoid leaking session/auth cookies onto payments-orchid host unless needed
-      if (isPaymentsHost && (cookie.name === 'sid' || cookie.name === 'csid' || cookie.name === 'smeta')) {
-        continue;
-      }
-
-      parts.push(`${cookie.name}=${cookie.value}`);
-    }
-
-    return parts.join('; ');
-  }
-}
+const https = require('https');
+const http = require('http');
+const { URL } = require('url');
 
 class HttpClient {
-  constructor(opts = {}) {
-    this.proxy = opts.proxy || null;
-    this.userAgent = opts.userAgent || '';
-    this._deviceProfile = opts.deviceProfile || 'android';
-    this._tlsOverride = opts.tlsOverride || null;
-    this.jar = new CookieJar();
-    this.sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
+  constructor(defaultHeaders = {}) {
+    this.defaultHeaders = {
+      Accept: 'application/json, text/plain, */*',
+      ...defaultHeaders,
+    };
   }
 
-  async destroySession() {
-    this.sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
-  }
-
-  async request(url, opts = {}) {
-    const method = opts.method || 'GET';
-    const headers = Object.assign({}, opts.headers || {});
-
-    const hasCookieHeader = Object.keys(headers).some((k) => k.toLowerCase() === 'cookie');
-    const cookieStr = this.jar.headerFor(url);
-    if (cookieStr && !hasCookieHeader) {
-      headers['cookie'] = cookieStr;
-    }
-
-    const fetchOpts = {
-      method,
-      headers,
-      redirect: 'follow',
+  request(targetUrl, options = {}) {
+    const method = (options.method || 'GET').toUpperCase();
+    const headers = {
+      ...this.defaultHeaders,
+      ...(options.headers || {}),
     };
 
-    if (method !== 'GET' && method !== 'HEAD' && opts.body !== undefined) {
-      fetchOpts.body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
-    }
+    return new Promise((resolve, reject) => {
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(targetUrl);
+      } catch (err) {
+        return reject(new Error(`Invalid URL: ${targetUrl}`));
+      }
 
-    const resp = await fetch(url, fetchOpts);
-    const raw = await resp.text();
+      const transport = parsedUrl.protocol === 'https:' ? https : http;
+      const bodyData =
+        options.body !== undefined && options.body !== null
+          ? typeof options.body === 'string'
+            ? options.body
+            : JSON.stringify(options.body)
+          : null;
 
-    const respHeaders = {};
-    resp.headers.forEach((value, key) => {
-      respHeaders[key.toLowerCase()] = value;
+      if (bodyData && !headers['Content-Type'] && !headers['content-type']) {
+        headers['Content-Type'] = 'application/json';
+      }
+      if (bodyData && !headers['Content-Length'] && !headers['content-length']) {
+        headers['Content-Length'] = Buffer.byteLength(bodyData);
+      }
+
+      const req = transport.request(
+        parsedUrl,
+        {
+          method,
+          headers,
+          timeout: options.timeout || 15000,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('end', () => {
+            const rawText = Buffer.concat(chunks).toString('utf8');
+            let parsedJson = null;
+            try {
+              parsedJson = rawText ? JSON.parse(rawText) : null;
+            } catch (_) {
+              parsedJson = null;
+            }
+            resolve({
+              status: res.statusCode,
+              ok: res.statusCode >= 200 && res.statusCode < 300,
+              headers: res.headers,
+              text: rawText,
+              data: parsedJson,
+            });
+          });
+        }
+      );
+
+      req.on('timeout', () => {
+        req.destroy(new Error(`Request timed out for ${targetUrl}`));
+      });
+      req.on('error', (err) => reject(err));
+
+      if (bodyData) {
+        req.write(bodyData);
+      }
+      req.end();
     });
+  }
 
-    if (typeof resp.headers.getSetCookie === 'function') {
-      this.jar.setFromHeaders(resp.headers.getSetCookie(), 'uber.com');
-    } else if (respHeaders['set-cookie']) {
-      this.jar.setFromHeaders(respHeaders['set-cookie'], 'uber.com');
-    }
+  get(targetUrl, options = {}) {
+    return this.request(targetUrl, { ...options, method: 'GET' });
+  }
 
-    let data = raw;
-    try {
-      data = JSON.parse(raw);
-    } catch {}
-
-    return {
-      status: resp.status,
-      data,
-      raw,
-      headers: respHeaders,
-    };
+  post(targetUrl, body, options = {}) {
+    return this.request(targetUrl, { ...options, method: 'POST', body });
   }
 }
 
-module.exports = { HttpClient, CookieJar };
+module.exports = HttpClient;
